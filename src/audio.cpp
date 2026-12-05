@@ -547,7 +547,7 @@ void AudioBridge::worker_main() {
 
         pid_t rx_pid = -1, tx_pid = -1;
         int rx_fd = -1, tx_fd = -1;
-        if (!spawn_pipe({arecord, "-q", "-D", pcm_dev, "-f", "S16_LE", "-r", std::to_string(sr), "-c", "2", "-t", "raw"},
+        if (!spawn_pipe({arecord, "-q", "-D", pcm_dev, "--buffer-time=60000", "-f", "S16_LE", "-r", std::to_string(sr), "-c", "2", "-t", "raw"},
                         true, rx_pid, rx_fd) ||
             !spawn_pipe({aplay, "-q", "-D", pcm_dev, "--buffer-time=60000", "-f", "S16_LE", "-r", std::to_string(sr), "-c", "2", "-t", "raw"},
                         false, tx_pid, tx_fd)) {
