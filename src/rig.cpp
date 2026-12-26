@@ -21,6 +21,12 @@
 #include "include/util.h"
 
 namespace {
+// Lab599 TX-500MP: Hamlib model 2060, which is not in a released Hamlib yet (Hamlib pull request 2441). Until it
+// is, a second rigctld that has the model can be installed under the name below. The radio is then offered in
+// the list, and that program is started for this one radio; every other radio uses the ordinary rigctld.
+constexpr int kLab599Tx500mp = 2060;
+constexpr const char* kTx500mpRigctld = "rigctld-tx500mp";
+
 struct ModePair { const char* tci; const char* hamlib; };
 const ModePair kTciToHamlib[] = {
     {"lsb", "LSB"}, {"usb", "USB"}, {"am", "AM"}, {"cw", "CW"}, {"rtty", "RTTY"},
@@ -62,6 +68,9 @@ std::vector<RigEntry> list_hamlib_rigs() {
         if (std::regex_search(line, m, re)) rigs.push_back({std::stoi(m[1]), m[2], util::trim(m[3])});
     }
     if (rigs.empty()) return fallback;
+    if (std::none_of(rigs.begin(), rigs.end(), [](const RigEntry& r) { return r.id == kLab599Tx500mp; }) &&
+        !platform::find_binary(kTx500mpRigctld).empty())
+        rigs.push_back({kLab599Tx500mp, "Lab599", "TX-500MP"});
     std::sort(rigs.begin(), rigs.end(), [](const RigEntry& a, const RigEntry& b) {
         std::string am = util::to_lower(a.mfg), bm = util::to_lower(b.mfg);
         if (am != bm) return am < bm;
@@ -197,7 +206,10 @@ void RigController::set_mode(const std::string& tci_mode) {
     state_.mode = m;
     ++set_gen_;
     last_set_ms_ = now_ms();
-    enqueue("M " + hl + " -1");
+    // TX-500MP: in its default CAT protocol the radio answers USB while it is in DIG. With the passband left
+    // unchanged (-1) Hamlib reads the mode first and writes nothing for a mode the radio already reports, so
+    // USB after DIG would leave the radio in DIG. With the normal passband (0) the mode is always written.
+    enqueue("M " + hl + (tx500mp_ && hl == "USB" ? " 0" : " -1"));
 }
 
 void RigController::set_ptt(bool on) {
@@ -306,7 +318,10 @@ void RigController::connect_rigctld() {
         }
     };
 
-    const std::string rigctld = platform::find_binary("rigctld");
+    std::string rigctld;
+    tx500mp_ = cfg.rig_model == kLab599Tx500mp;
+    if (tx500mp_) rigctld = platform::find_binary(kTx500mpRigctld);
+    if (rigctld.empty()) rigctld = platform::find_binary("rigctld");
     if (rigctld.empty()) {
         log_connect_error_once("Error: rigctld not found (install hamlib)");
         return;

@@ -86,6 +86,7 @@ private:
     bool quit_ = false;
 
     std::atomic<bool> connected_{false};
+    std::atomic<bool> tx500mp_{false};        // the running rigctld was started for the Lab599 TX-500MP
     std::atomic<uint64_t> set_gen_{0};        // bumped by every freq/mode change we send; invalidates in-flight polls
     std::atomic<int64_t> last_set_ms_{0};
 
