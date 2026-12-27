@@ -1,0 +1,29 @@
+# The build a Link705 card installs as "TCIBridge (beta)": made from a tag
+# v<TCIBridge's version>-link705.<n> on the branch link705 and published as
+# that tag's release, with link705/build-bundle.sh (see its head).
+name: Link705 release
+
+on:
+  push:
+    tags: ['v*-link705.*']
+
+permissions:
+  contents: write
+
+jobs:
+  bundle:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build in Debian 13 for arm64
+        run: |
+          mkdir out
+          docker run --rm -e GITHUB_SHA -v "$PWD":/src:ro -v "$PWD/out":/out \
+            debian:trixie bash /src/link705/build-bundle.sh "${GITHUB_REF_NAME#v}" /out
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --title "TCIBridge for Link705 ${GITHUB_REF_NAME#v}" \
+            --notes "The build a Link705 card installs from its TCI tab (beta). Sources: the file SOURCES in the archive." \
+            --prerelease out/link705-tcibridge-*-arm64.tar.gz out/SHA256SUMS

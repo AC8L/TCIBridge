@@ -75,7 +75,11 @@ std::vector<std::string> list_serial_ports() {
                 ports.push_back("/dev/" + n);
     } else {
         // /dev/serial/by-id has stable names that survive re-plugging (e.g. usb-Silicon_Labs_CP2102N_...-if00-port0).
-        for (const std::string& n : list_dir("/dev/serial/by-id")) ports.push_back("/dev/serial/by-id/" + n);
+        // TCIBRIDGE_SERIAL_DIR names another folder of such names: a host that manages the ports itself
+        // (a Link705 card, whose hat has two serial ports that are not USB) lists its own there.
+        const char* own = std::getenv("TCIBRIDGE_SERIAL_DIR");
+        const std::string by_id = (own && *own) ? own : "/dev/serial/by-id";
+        for (const std::string& n : list_dir(by_id)) ports.push_back(by_id + "/" + n);
         if (ports.empty()) {
             for (const std::string& n : list_dir("/dev"))
                 if (starts_with(n, "ttyUSB") || starts_with(n, "ttyACM")) ports.push_back("/dev/" + n);

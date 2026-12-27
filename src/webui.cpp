@@ -1,6 +1,7 @@
 #include "include/webui.h"
 
 #include <algorithm>
+#include <cstdlib>
 
 #include "include/log.h"
 #include "include/platform.h"
@@ -194,7 +195,10 @@ HttpResponse WebUi::handle_save(const HttpRequest& req) {
     // The port ends up as a command-line argument for rigctld: only accept a plain device path.
     const std::string port = field("serial_port", "");
     if (!port.empty()) {
-        const bool ok = port.rfind("/dev/", 0) == 0 && port.size() < 200 &&
+        // A host that lists its own port names (TCIBRIDGE_SERIAL_DIR, see platform.cpp) may keep them outside /dev.
+        const char* own = std::getenv("TCIBRIDGE_SERIAL_DIR");
+        const std::string own_dir = (own && *own) ? std::string(own) + "/" : std::string("/dev/");
+        const bool ok = (port.rfind("/dev/", 0) == 0 || port.rfind(own_dir, 0) == 0) && port.size() < 200 &&
                         std::all_of(port.begin(), port.end(), [](unsigned char c) { return c > 0x20 && c != 0x7F; });
         if (!ok) return text_response(400, "Invalid serial port");
     }
