@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <optional>
 
 #include "include/log.h"
 #include "include/util.h"
@@ -34,7 +35,7 @@ TciBridge::TciBridge(BridgeConfig cfg, std::string config_path, Server &server,
 
 std::vector<std::string> TciBridge::initial_sync_messages() const {
     const RadioState &s = state_;
-    return {
+    std::vector<std::string> lines = {
         "protocol:esdr,2.1;",
         "device:" + cfg_.rig_name + " (TCI Bridge);",
         "receive_only:false;",
@@ -61,6 +62,11 @@ std::vector<std::string> TciBridge::initial_sync_messages() const {
         "start;",
         "ready;",
     };
+    if (s.rx_filter_known) // after the mode, which decides what a filter passes
+        lines.insert(std::find(lines.begin(), lines.end(), "modulation:0," + s.mode + ";") + 1,
+                     "rx_filter_band:0," + std::to_string(s.rx_filter_low) + "," +
+                         std::to_string(s.rx_filter_high) + ";");
+    return lines;
 }
 
 void TciBridge::on_client_open(ClientId id) {
@@ -263,6 +269,21 @@ void TciBridge::handle_text_command(ClientId id, const std::string &raw) {
                 continue;
             server_.broadcast_text("tune:" + std::to_string(*rx) + "," +
                                    bool_str(state_.tune) + ";");
+        } else if (cmd == "rx_filter_band" && args.size() >= 1) {
+            // Answered by the radio's filter in use, when it is known (RigController::apply_filter): to
+            // everyone, as a change of frequency is. Anything that is not a band (low below high) is a read.
+            auto rx = I(0);
+            if (!rx || *rx != 0)
+                continue;
+            std::optional<long long> low, high;
+            if (args.size() >= 3) {
+                low = I(1);
+                high = I(2);
+            }
+            if (low && high && *low < *high && *low > -100000 && *high < 100000)
+                rig_.set_filter(static_cast<int>(*low), static_cast<int>(*high));
+            else
+                rig_.read_filter();
         } else if (cmd == "audio_start") {
             state_.audio_enabled = true;
             audio_.add_audio_client(id);

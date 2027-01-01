@@ -16,4 +16,7 @@ struct RadioState {
     std::string audio_sample_type = "float32";
     int audio_samples = 2048;
     bool split = false;
+    bool rx_filter_known = false;   // the radio's receive filter was read (Lab599 TX-500MP only)
+    int rx_filter_low = 0;          // what it passes, in Hz of audio
+    int rx_filter_high = 0;
 };

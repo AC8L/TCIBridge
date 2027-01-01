@@ -87,6 +87,39 @@ constexpr int kReplyTimeoutMs = 1000;     // max wait for one line from rigctld 
 constexpr int kReconnectDelayMs = 3000;
 constexpr int64_t kPollHoldoffMs = 700;   // after we set freq/mode, ignore poll results for a moment (see apply_poll)
 
+// The Lab599 TX-500MP chooses its receive filter by number (CAT "FLab;": a the receive filter 0 to 3, b the
+// transmit filter 0 or 1; "FL;" reads them). Hamlib's model ignores the passband, so the number goes through
+// rigctld's raw command. What each filter passes, in Hz of audio at 6 dB down, was measured on the radio
+// (Link705, docs/bench-results.md, 2026-12-28) and differs by mode; a mode that was not measured has no entry.
+struct FilterBand { int low, high; };
+constexpr int kFilterCount = 4;
+constexpr FilterBand kTx500mpDigu[kFilterCount] = {{220, 3200}, {270, 2250}, {350, 1500}, {530, 980}};
+constexpr FilterBand kTx500mpUsb[kFilterCount] = {{270, 3260}, {320, 3010}, {320, 2710}, {350, 2400}};
+constexpr const char* kFilterCmd = "FILTER";   // queued for the worker, never sent to rigctld as it is
+// rigctld's raw command in its extended form, which always ends with a "RPRT" line: "+w FL;" writes FL; and
+// reads one answer; "+W FLab; 0" writes and reads nothing (a plain "w" would wait for an answer that a set
+// never gets, and print nothing at all).
+constexpr const char* kFilterRead = "+w FL;";
+
+const FilterBand* tx500mp_filters(const std::string& tci_mode) {
+    if (tci_mode == "digu") return kTx500mpDigu;
+    if (tci_mode == "usb") return kTx500mpUsb;
+    return nullptr;
+}
+
+// The narrowest filter that holds low to high; the widest when none does.
+int choose_filter(const FilterBand* bands, int low, int high) {
+    int best = -1, widest = 0;
+    for (int i = 0; i < kFilterCount; ++i) {
+        const int width = bands[i].high - bands[i].low;
+        if (width > bands[widest].high - bands[widest].low) widest = i;
+        if (bands[i].low <= low && high <= bands[i].high &&
+            (best < 0 || width < bands[best].high - bands[best].low))
+            best = i;
+    }
+    return best < 0 ? widest : best;
+}
+
 int64_t now_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
@@ -97,6 +130,7 @@ std::string coalesce_key(const std::string& cmd) {
     if (cmd.rfind("F ", 0) == 0) return "F";
     if (cmd.rfind("M ", 0) == 0) return "M";
     if (cmd.rfind("L RFPOWER", 0) == 0) return "L RFPOWER";
+    if (cmd.rfind(kFilterCmd, 0) == 0) return kFilterCmd;
     return "";
 }
 
@@ -210,6 +244,26 @@ void RigController::set_mode(const std::string& tci_mode) {
     // unchanged (-1) Hamlib reads the mode first and writes nothing for a mode the radio already reports, so
     // USB after DIG would leave the radio in DIG. With the normal passband (0) the mode is always written.
     enqueue("M " + hl + (tx500mp_ && hl == "USB" ? " 0" : " -1"));
+    mode_changed();
+}
+
+void RigController::read_filter() {
+    if (!tx500mp_ || !tx500mp_filters(state_.mode)) return;
+    filter_asked_ = true;
+    enqueue(std::string(kFilterCmd) + "?");
+}
+
+void RigController::set_filter(int low, int high) {
+    if (!tx500mp_ || !tx500mp_filters(state_.mode)) return;
+    filter_asked_ = true;
+    enqueue(std::string(kFilterCmd) + " " + state_.mode + " " + std::to_string(low) + " " + std::to_string(high));
+}
+
+// Runs on the server thread. What a filter passes depends on the mode, and the radio keeps a filter for each
+// mode: the band known so far is no longer true. Clients that never asked for the filter are told nothing.
+void RigController::mode_changed() {
+    state_.rx_filter_known = false;
+    if (filter_asked_) read_filter();
 }
 
 void RigController::set_ptt(bool on) {
@@ -242,7 +296,19 @@ void RigController::apply_poll(uint64_t gen, std::optional<long long> freq, cons
     if (!tci_mode.empty() && tci_mode != state_.mode) {
         state_.mode = tci_mode;
         server_.broadcast_text("modulation:0," + tci_mode + ";");
+        mode_changed();
     }
+}
+
+// Runs on the server thread: the radio has this receive filter in use.
+void RigController::apply_filter(int number) {
+    const FilterBand* bands = tx500mp_filters(state_.mode);
+    if (!bands || number < 0 || number >= kFilterCount) return;
+    state_.rx_filter_known = true;
+    state_.rx_filter_low = bands[number].low;
+    state_.rx_filter_high = bands[number].high;
+    server_.broadcast_text("rx_filter_band:0," + std::to_string(bands[number].low) + "," +
+                           std::to_string(bands[number].high) + ";");
 }
 
 // ---------------- worker thread ----------------
@@ -285,6 +351,11 @@ void RigController::worker_main() {
                 if (queue_.empty()) break;
                 cmd = queue_.front();
                 queue_.pop_front();
+            }
+            if (cmd.rfind(kFilterCmd, 0) == 0) {
+                run_filter(cmd);
+                if (!connected_) break;
+                continue;
             }
             auto reply = send_cmd(cmd);
             if (!connected_) break;
@@ -431,6 +502,7 @@ RigController::ReadResult RigController::read_line(std::string& out, int timeout
 
 // Sends one rigctld command and collects its reply, using the same end-of-reply rules as the Python version:
 //   "f" and "t": one line.   "m": two lines (mode, passband).   anything else: until a "RPRT n" line.
+//   The extended form ("+..."): until a line that has "RPRT n" in it.
 std::vector<std::string> RigController::send_cmd(const std::string& raw) {
     std::vector<std::string> lines;
     if (!connected_ || sock_ < 0) return lines;
@@ -448,6 +520,9 @@ std::vector<std::string> RigController::send_cmd(const std::string& raw) {
             if (r == ReadResult::Closed) { problem = "rigctld closed the connection"; break; }
             lines.push_back(txt);
             if (txt.rfind("RPRT ", 0) == 0) break;
+            // The extended form ("+..."): the report follows the answer on the same line when the answer has
+            // no line end of its own, as a raw command's has not.
+            if (!cmd.empty() && cmd[0] == '+' && txt.find("RPRT ") != std::string::npos) break;
             if ((cmd == "f" || cmd == "t") && lines.size() == 1) break;
             if (cmd == "m" && lines.size() == 2) break;
         }
@@ -463,6 +538,49 @@ std::vector<std::string> RigController::send_cmd(const std::string& raw) {
         lines.clear();
     }
     return lines;
+}
+
+std::optional<std::pair<int, char>> RigController::read_fl() {
+    for (const std::string& line : send_cmd(kFilterRead)) {
+        const size_t at = line.find("Reply: FL");
+        if (at == std::string::npos || line.size() < at + 12) continue;
+        const char rx = line[at + 9], tx = line[at + 10];
+        if (rx >= '0' && rx < '0' + kFilterCount && (tx == '0' || tx == '1') && line[at + 11] == ';')
+            return std::make_pair(rx - '0', tx);
+    }
+    return std::nullopt;
+}
+
+// Worker thread. "FILTER?" reads the filter in use; "FILTER <mode> <low> <high>" first chooses the one for that
+// band in that mode. Either way the server thread is told the number the radio has afterwards. A radio (or a
+// rigctld in between) that does not answer leaves the client unanswered, as before this command was known.
+void RigController::run_filter(const std::string& cmd) {
+    auto now = read_fl();
+    if (!connected_) return;
+    if (!now) {
+        LOG_WARN("The radio's receive filter was not read");
+        return;
+    }
+    const std::vector<std::string> parts = util::split(cmd, ' ');
+    if (parts.size() == 4) {
+        const FilterBand* bands = tx500mp_filters(parts[1]);
+        auto low = util::parse_int(parts[2]), high = util::parse_int(parts[3]);
+        if (bands && low && high) {
+            const int want = choose_filter(bands, static_cast<int>(*low), static_cast<int>(*high));
+            if (want != now->first) {
+                send_cmd(std::string("+W FL") + static_cast<char>('0' + want) + now->second + "; 0");
+                if (!connected_) return;
+                now = read_fl();
+                if (!connected_) return;
+                if (!now || now->first != want) {
+                    LOG_WARN("The radio did not take receive filter %d", want);
+                    if (!now) return;
+                }
+            }
+        }
+    }
+    const int number = now->first;
+    server_.post([this, number] { apply_filter(number); });
 }
 
 void RigController::poll_rig() {

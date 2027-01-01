@@ -7,6 +7,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "config.h"
@@ -50,6 +51,10 @@ public:
     void set_ptt(bool on);
     void set_tune(bool on);
     void set_drive(int percent);
+    // The receive filter, for TCI's rx_filter_band. Only the Lab599 TX-500MP has one here, and only in a mode
+    // whose filters were measured: for every other radio and mode nothing is asked and nothing is answered.
+    void read_filter();
+    void set_filter(int low, int high);
 
     bool connected() const { return connected_; }
     std::string status_text() const;
@@ -65,6 +70,8 @@ private:
     ReadResult read_line(std::string& out, int timeout_ms);
     bool write_all(const std::string& data);
     void poll_rig();
+    void run_filter(const std::string& cmd);        // a queued "FILTER?" or "FILTER <mode> <low> <high>"
+    std::optional<std::pair<int, char>> read_fl();  // the radio's receive filter number and transmit filter digit
     bool wait_for_work(int64_t until_ms);           // false when told to quit/restart
 
     // --- either thread ---
@@ -75,6 +82,9 @@ private:
 
     // --- server thread (via Server::post) ---
     void apply_poll(uint64_t gen, std::optional<long long> freq, const std::string& tci_mode);
+    void apply_filter(int number);
+    void mode_changed();                            // each mode has filters of its own
+    bool filter_asked_ = false;                     // a client has asked for the receive filter
 
     // shared, guarded by mu_
     mutable std::mutex mu_;
