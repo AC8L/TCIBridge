@@ -42,8 +42,9 @@ void wr32le(uint8_t* p, uint32_t v) {
 }
 
 std::vector<uint8_t> build_tci_audio_packet(
-    const float* stereo, size_t frames, int sample_rate, bool as_int16, uint32_t stream_type, uint32_t seq) {
-    const uint32_t nsamp = static_cast<uint32_t>(frames * 2);
+    const float* stereo, size_t frames, int sample_rate, bool as_int16, uint32_t stream_type, uint32_t seq,
+    uint32_t channels = 2) {
+    const uint32_t nsamp = static_cast<uint32_t>(frames * channels);
     const uint32_t fmt = as_int16 ? kFormatInt16 : kFormatFloat32;
     const size_t pcm_bytes = nsamp * (as_int16 ? 2 : 4);
 
@@ -53,7 +54,7 @@ std::vector<uint8_t> build_tci_audio_packet(
     wr32le(pkt.data() + 2 * 4, fmt);
     wr32le(pkt.data() + 5 * 4, nsamp);
     wr32le(pkt.data() + 6 * 4, stream_type);
-    wr32le(pkt.data() + 7 * 4, 2);            // 2 channels (stereo)
+    wr32le(pkt.data() + 7 * 4, channels);     // 2 channels (stereo), or 1 for a client that asked for it
     wr32le(pkt.data() + 8 * 4, seq);
 
     uint8_t* dst = pkt.data() + kTciHeaderSize;
@@ -71,6 +72,18 @@ std::vector<uint8_t> build_tci_audio_packet(
             wr32le(dst + i * 4, bits);
         }
     }
+    return pkt;
+}
+
+// A transmit request for a one-channel client: the header alone, its length the samples wanted.
+std::vector<uint8_t> build_tci_chrono_request(uint32_t nsamp, int sample_rate, bool as_int16, uint32_t seq) {
+    std::vector<uint8_t> pkt(kTciHeaderSize, 0);
+    wr32le(pkt.data() + 1 * 4, static_cast<uint32_t>(sample_rate));
+    wr32le(pkt.data() + 2 * 4, as_int16 ? kFormatInt16 : kFormatFloat32);
+    wr32le(pkt.data() + 5 * 4, nsamp);
+    wr32le(pkt.data() + 6 * 4, kStreamTxChrono);
+    wr32le(pkt.data() + 7 * 4, 1);
+    wr32le(pkt.data() + 8 * 4, seq);
     return pkt;
 }
 
@@ -250,6 +263,7 @@ void AudioBridge::add_audio_client(ClientId id) {
     std::lock_guard<std::mutex> lock(clients_mu_);
     if (std::find(audio_clients_.begin(), audio_clients_.end(), id) == audio_clients_.end())
         audio_clients_.push_back(id);
+    if (auto it = streams_.find(id); it != streams_.end()) it->second.pending.clear();
 }
 
 void AudioBridge::remove_audio_client(ClientId id) {
@@ -263,31 +277,100 @@ void AudioBridge::set_tx_owner(ClientId id) {
     tx_owner_ = id;
 }
 
+void AudioBridge::set_client_channels(ClientId id, int channels) {
+    std::lock_guard<std::mutex> lock(clients_mu_);
+    ClientStream& c = streams_[id];
+    if (c.channels != channels) {
+        c.pending.clear();
+        c.keyed = false;
+    }
+    c.channels = channels;
+}
+
+int AudioBridge::client_channels(ClientId id) {
+    std::lock_guard<std::mutex> lock(clients_mu_);
+    auto it = streams_.find(id);
+    return it == streams_.end() ? 2 : it->second.channels;
+}
+
+void AudioBridge::set_client_samples(ClientId id, int samples) {
+    std::lock_guard<std::mutex> lock(clients_mu_);
+    streams_[id].samples = samples;
+}
+
+void AudioBridge::forget_client(ClientId id) {
+    std::lock_guard<std::mutex> lock(clients_mu_);
+    streams_.erase(id);
+}
+
 void AudioBridge::emit_rx_and_chrono(const float* stereo, size_t frames, int sr) {
-    std::vector<ClientId> targets;
+    using Packet = std::shared_ptr<std::vector<uint8_t>>;
+    std::vector<ClientId> targets;                   // the two-channel clients
+    std::vector<std::pair<ClientId, Packet>> own;    // packets made for one client: the one-channel clients
     ClientId owner = 0;
+    const bool is_i16 = (state_.audio_sample_type == "int16");
+    const bool tx = state_.tx;
     {
         std::lock_guard<std::mutex> lock(clients_mu_);
         if (audio_clients_.empty()) return;
-        targets = audio_clients_;
         owner = tx_owner_;
+        for (ClientId id : audio_clients_) {
+            auto it = streams_.find(id);
+            if (it == streams_.end() || it->second.channels != 1) targets.push_back(id);
+        }
+        for (auto& [id, c] : streams_) {
+            if (c.channels != 1) continue;
+            // Its block: what it asked for, or the bridge's audio_stream_samples (never more than 2048).
+            const size_t n = static_cast<size_t>(std::max(100, std::min(2048, c.samples > 0 ? c.samples : state_.audio_samples)));
+            const bool listening = std::find(audio_clients_.begin(), audio_clients_.end(), id) != audio_clients_.end();
+            if (listening) {
+                // One channel made of both: the card's left and right halved and added.
+                for (size_t i = 0; i < frames; ++i) c.pending.push_back((stereo[i * 2] + stereo[i * 2 + 1]) * 0.5f);
+                size_t done = 0;
+                while (c.pending.size() - done >= n) {
+                    own.emplace_back(id, std::make_shared<std::vector<uint8_t>>(build_tci_audio_packet(
+                                             c.pending.data() + done, n, sr, is_i16, kStreamRxAudio, c.rx_cnt++, 1)));
+                    done += n;
+                }
+                c.pending.erase(c.pending.begin(), c.pending.begin() + static_cast<ptrdiff_t>(done));
+            }
+            if (tx && owner == id) {
+                // Ask for what the sound card takes, one block ahead: the answer to this request is played
+                // with the next 50 ms, and a block need not divide them.
+                if (!c.keyed) {
+                    c.keyed = true;
+                    c.owed = n;
+                }
+                c.owed += frames;
+                while (c.owed >= n) {
+                    own.emplace_back(id, std::make_shared<std::vector<uint8_t>>(build_tci_chrono_request(
+                                             static_cast<uint32_t>(n), sr, is_i16, c.tx_cnt++)));
+                    c.owed -= n;
+                }
+                owner = 0;  // it has its own requests: none of the two-channel kind
+            } else {
+                c.keyed = false;
+            }
+        }
     }
 
-    const bool is_i16 = (state_.audio_sample_type == "int16");
-    auto rx_pkt = std::make_shared<std::vector<uint8_t>>(
-        build_tci_audio_packet(stereo, frames, sr, is_i16, kStreamRxAudio, rx_cnt_));
+    Packet rx_pkt;
+    if (!targets.empty())
+        rx_pkt = std::make_shared<std::vector<uint8_t>>(
+            build_tci_audio_packet(stereo, frames, sr, is_i16, kStreamRxAudio, rx_cnt_));
     rx_cnt_ = (rx_cnt_ + 1) & 0xFFFFFFFFu;
 
-    std::shared_ptr<std::vector<uint8_t>> chrono_pkt;
-    if (state_.tx && owner != 0) {
+    Packet chrono_pkt;
+    if (tx && owner != 0) {
         chrono_pkt = std::make_shared<std::vector<uint8_t>>(
             build_tci_audio_packet(stereo, frames, sr, is_i16, kStreamTxChrono, tx_cnt_));
         tx_cnt_ = (tx_cnt_ + 1) & 0xFFFFFFFFu;
     }
 
-    server_.post([this, targets = std::move(targets), rx_pkt, owner, chrono_pkt]() {
+    server_.post([this, targets = std::move(targets), own = std::move(own), rx_pkt, owner, chrono_pkt]() {
         for (ClientId id : targets) server_.send_binary(id, rx_pkt->data(), rx_pkt->size());
         if (chrono_pkt && owner != 0) server_.send_binary(owner, chrono_pkt->data(), chrono_pkt->size());
+        for (const auto& [id, pkt] : own) server_.send_binary(id, pkt->data(), pkt->size());
     });
 }
 #if defined(__APPLE__)

@@ -70,6 +70,7 @@ void TciBridge::on_client_open(ClientId id) {
 
 void TciBridge::on_client_close(ClientId id) {
     audio_.remove_audio_client(id);
+    audio_.forget_client(id);
     if (tx_owner_ == id) {
         tx_owner_ = 0;
         audio_.set_tx_owner(0);
@@ -195,8 +196,21 @@ void TciBridge::handle_text_command(ClientId id, const std::string &raw) {
                     state_.audio_samples = static_cast<int>(std::max<long long>(
                         100, std::min<long long>(2048, *n)));
             }
+            if (!args.empty() && util::is_digits(args[0]))
+                audio_.set_client_samples(id, state_.audio_samples);
             server_.broadcast_text("audio_stream_samples:" +
                                    std::to_string(state_.audio_samples) + ";");
+        } else if (cmd == "audio_stream_channels") {
+            // Each client's own, and answered to it alone: one that asks
+            // for 1 gets one channel, the others keep their two.
+            if (!args.empty()) {
+                auto n = I(0);
+                if (n && (*n == 1 || *n == 2))
+                    audio_.set_client_channels(id, static_cast<int>(*n));
+            }
+            server_.send_text(id, "audio_stream_channels:" +
+                                      std::to_string(audio_.client_channels(id)) +
+                                      ";");
         } else if (cmd == "split_enable" && args.size() >= 1) {
             auto rx = I(0);
             if (!rx)
