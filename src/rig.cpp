@@ -240,11 +240,27 @@ void RigController::set_mode(const std::string& tci_mode) {
     state_.mode = m;
     ++set_gen_;
     last_set_ms_ = now_ms();
-    // TX-500MP: in its default CAT protocol the radio answers USB while it is in DIG. With the passband left
-    // unchanged (-1) Hamlib reads the mode first and writes nothing for a mode the radio already reports, so
-    // USB after DIG would leave the radio in DIG. With the normal passband (0) the mode is always written.
-    enqueue("M " + hl + (tx500mp_ && hl == "USB" ? " 0" : " -1"));
+    enqueue(mode_cmd(hl));
     mode_changed();
+}
+
+// TX-500MP: in its default CAT protocol the radio answers USB while it is in DIG. With the passband left
+// unchanged (-1) Hamlib reads the mode first and writes nothing for a mode the radio already reports, so
+// USB after DIG would leave the radio in DIG. With the normal passband (0) the mode is always written.
+std::string RigController::mode_cmd(const std::string& hamlib_mode) const {
+    return "M " + hamlib_mode + (tx500mp_ && hamlib_mode == "USB" ? " 0" : " -1");
+}
+
+// Runs on the server thread, once for each new connection to the Lab599 TX-500MP. The bridge names a mode from
+// its start (digu), and a mode read from the radio is never taken: until a program sets one, nothing has told
+// the radio. A program that wants the mode the bridge already names sends none (RadioMail does not), and the
+// radio then transmits in whatever mode it was left in (RadioMail through the bridge gave under 1 W of 10 W
+// until the radio was in DIG). So the radio is given the mode the bridge names. Never a CW mode.
+void RigController::write_named_mode() {
+    const std::string hl = tci_to_hamlib_mode(state_.mode);
+    if (!tx500mp_ || hl.empty() || hl == "CW" || hl == "CWR") return;
+    LOG_INFO("Lab599 TX-500MP: the radio is given the mode the bridge names (%s)", state_.mode.c_str());
+    enqueue(mode_cmd(hl));
 }
 
 void RigController::read_filter() {
@@ -451,6 +467,7 @@ void RigController::connect_rigctld() {
     }
     set_status("Connected (" + cfg.rig_name + ")");
     LOG_INFO("Rig connected: %s", conn_info.c_str());
+    if (tx500mp_) server_.post([this] { write_named_mode(); });
 }
 
 void RigController::disconnect() {

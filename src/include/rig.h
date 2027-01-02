@@ -84,6 +84,8 @@ private:
     void apply_poll(uint64_t gen, std::optional<long long> freq, const std::string& tci_mode);
     void apply_filter(int number);
     void mode_changed();                            // each mode has filters of its own
+    void write_named_mode();                        // TX-500MP: the radio gets the mode the bridge names
+    std::string mode_cmd(const std::string& hamlib_mode) const;   // rigctld's line that sets this mode
     bool filter_asked_ = false;                     // a client has asked for the receive filter
 
     // shared, guarded by mu_
